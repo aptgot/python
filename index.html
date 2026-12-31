@@ -1,0 +1,937 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clownfish Aquarium — Procedural Three.js</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100vw; height: 100vh;
+    margin: 0; overflow: hidden;
+    background: linear-gradient(180deg, #1a3a5c 0%, #0a1628 100%);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
+  }
+  #scene { position: fixed; inset: 0; display: block; }
+  /* cinematic vignette */
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none; z-index: 2;
+    background: radial-gradient(ellipse at 50% 42%, rgba(0,0,0,0) 55%, rgba(2,8,18,0.42) 100%);
+  }
+  .card {
+    position: fixed; z-index: 3; pointer-events: none;
+    color: #dff1fb;
+    background: rgba(10, 24, 42, 0.42);
+    border: 1px solid rgba(160, 220, 255, 0.16);
+    border-radius: 14px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 6px 24px rgba(0,0,0,0.25);
+  }
+  #title-card { top: 18px; left: 18px; padding: 12px 18px 11px; }
+  #title-card h1 { font-size: 17px; font-weight: 600; letter-spacing: 0.4px; }
+  #title-card h1 span { color: #ffb74d; }
+  #title-card p { font-size: 11.5px; opacity: 0.72; margin-top: 3px; font-style: italic; }
+  #hint {
+    bottom: 16px; left: 50%; transform: translateX(-50%);
+    padding: 8px 16px; font-size: 12px; opacity: 0.85; white-space: nowrap;
+  }
+  #hint b { color: #9fd8ff; font-weight: 600; }
+  #loading {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px; color: #cfe9fa;
+    background: linear-gradient(180deg, #1a3a5c 0%, #0a1628 100%);
+    transition: opacity 0.9s ease; font-size: 14px; letter-spacing: 1px;
+  }
+  #loading.hidden { opacity: 0; pointer-events: none; }
+  .spinner {
+    width: 42px; height: 42px; border-radius: 50%;
+    border: 3px solid rgba(160, 220, 255, 0.18);
+    border-top-color: #ffb74d;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #err {
+    position: fixed; z-index: 20; inset: auto 16px 16px 16px; display: none;
+    padding: 12px 16px; border-radius: 10px; color: #ffd7d7;
+    background: rgba(80, 10, 10, 0.85); font-size: 13px; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="vignette"></div>
+<div id="title-card" class="card">
+  <h1>🐠 Clownfish <span>Aquarium</span></h1>
+  <p>Amphiprion ocellaris &middot; fully procedural Three.js scene</p>
+</div>
+<div id="hint" class="card"><b>Drag</b> orbit &nbsp;·&nbsp; <b>Scroll</b> zoom &nbsp;·&nbsp; <b>Right-drag</b> pan</div>
+<div id="loading"><div class="spinner"></div><div>filling the tank…</div></div>
+<div id="err"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const errBox = document.getElementById('err');
+function fatal(msg) {
+  errBox.style.display = 'block';
+  errBox.textContent = '⚠ ' + msg;
+  document.getElementById('loading').classList.add('hidden');
+}
+window.addEventListener('error', e => fatal(e.message));
+
+try { main(); } catch (e) { fatal(e.message); throw e; }
+
+function main() {
+
+/* ============================================================
+   Renderer / Scene / Camera
+============================================================ */
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setClearColor(0x0a1628, 1);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x0a1628, 22, 80);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 250);
+camera.position.set(5.8, 4.3, 7.6);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.8, 0);            // centre of the aquarium
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 3.4;
+controls.maxDistance = 24;
+controls.maxPolarAngle = Math.PI * 0.495;  // never dive below the floor
+controls.update();
+
+const uTime = { value: 0 };                // shared clock uniform for every shader
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+
+/* Tank constants: 6 wide (x), 3 deep (z), 4 tall (y); floor of glass at y=0 */
+const TANK = { w: 6, d: 3, h: 4, glass: 0.06, waterTop: 3.55 };
+
+/* ============================================================
+   Procedural environment map (PMREM) — gives glass, eyes and
+   bubbles something real to reflect. No external assets.
+============================================================ */
+const CAUSTIC_GLSL = /* glsl */`
+float caustic(vec2 uv, float t) {
+  vec2 p = mod(uv * 6.2831853, 6.2831853) - 250.0;
+  vec2 i = p;
+  float c = 1.0;
+  float inten = 0.005;
+  for (int n = 0; n < 4; n++) {
+    float tt = t * (1.0 - (3.5 / float(n + 1)));
+    i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+    c += 1.0 / max(length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten))), 1e-4);
+  }
+  c /= 4.0;
+  c = 1.17 - pow(c, 1.4);
+  return pow(abs(c), 8.0);
+}`;
+
+function gradientSphereMaterial(animated) {
+  return new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: animated ? uTime : { value: 0 },
+      uBottom: { value: new THREE.Color(0x0a1628) },
+      uTop:    { value: new THREE.Color(0x1a3a5c) },
+      uCaustic: { value: animated ? 0.06 : 0.0 }
+    },
+    vertexShader: /* glsl */`
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      varying vec3 vDir;
+      uniform float uTime;
+      uniform vec3 uBottom, uTop;
+      uniform float uCaustic;
+      ${CAUSTIC_GLSL}
+      void main() {
+        vec3 d = normalize(vDir);
+        float g = smoothstep(0.0, 0.65, d.y);
+        vec3 col = mix(uBottom, uTop, g);
+        // faint animated caustic shimmer high up, like light through a surface
+        vec2 cuv = d.xz / max(0.35, d.y + 0.9);
+        float c = caustic(cuv * 1.3, uTime * 0.45);
+        col += vec3(0.30, 0.55, 0.72) * c * uCaustic * smoothstep(0.05, 0.8, d.y);
+        // very soft glow band above the horizon (zero at/below it, so the
+        // fogged ground blends seamlessly into the dome)
+        col += vec3(0.016, 0.034, 0.052) * pow(max(0.0, 1.0 - abs(d.y - 0.12)), 10.0) * smoothstep(0.0, 0.12, d.y);
+        gl_FragColor = vec4(col, 1.0);
+        #include <colorspace_fragment>
+      }`
+  });
+}
+
+{ // build a tiny HDR-ish room and bake it with PMREM
+  const envScene = new THREE.Scene();
+  envScene.add(new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), gradientSphereMaterial(false)));
+  const panel = (w, h, r, g, b, x, y, z, rx, ry) => {
+    const m = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(r, g, b), side: THREE.DoubleSide })
+    );
+    m.position.set(x, y, z); m.rotation.set(rx, ry, 0);
+    envScene.add(m);
+  };
+  panel(18, 8, 12.0, 10.0, 7.5, 0, 14, 0, Math.PI / 2, 0);  // warm ceiling softbox (aquarium lamp)
+  panel(10, 4, 1.6, 2.6, 3.6, -20, 6, 6, 0, Math.PI / 2);   // cool side fill
+  panel(10, 4, 1.1, 1.9, 2.8, 20, 5, -4, 0, -Math.PI / 2);  // cool side fill
+  panel(14, 3, 0.9, 1.4, 2.0, 0, 3, -22, 0, 0);             // dim back bounce
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(envScene, 0.035).texture;
+  pmrem.dispose();
+}
+
+/* Visible animated background dome */
+const bgDome = new THREE.Mesh(new THREE.SphereGeometry(120, 48, 24), gradientSphereMaterial(true));
+bgDome.frustumCulled = false;
+scene.add(bgDome);
+
+/* Ground the tank stands on — fades into the deep via fog */
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(140, 64),
+  new THREE.MeshStandardMaterial({ color: 0x0a1b2e, roughness: 1, metalness: 0, envMapIntensity: 0.12 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.905;
+ground.receiveShadow = true;
+scene.add(ground);
+
+/* ============================================================
+   Lighting
+============================================================ */
+scene.add(new THREE.AmbientLight(0xb3e5fc, 0.4));
+
+const sun = new THREE.DirectionalLight(0xfff8e1, 1.0);
+sun.position.set(6, 10, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -9; sun.shadow.camera.right = 9;
+sun.shadow.camera.top = 9;   sun.shadow.camera.bottom = -9;
+sun.shadow.camera.near = 2;  sun.shadow.camera.far = 30;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.02;
+scene.add(sun, sun.target);
+sun.target.position.set(0, 1, 0);
+
+const lamp = new THREE.PointLight(0xffe0b2, 0.8, 8, 1.3);   // aquarium lamp, top-centre, with falloff
+lamp.position.set(0, 3.75, 0);
+scene.add(lamp);
+
+const rim = new THREE.DirectionalLight(0x6fc3ff, 0.3);      // cool rim/fill from behind
+rim.position.set(-7, 4, -6);
+scene.add(rim);
+
+/* ============================================================
+   Glass aquarium — 5 physical glass panels + frame + stand
+============================================================ */
+const tankGroup = new THREE.Group();
+scene.add(tankGroup);
+
+const glassMat = new THREE.MeshPhysicalMaterial({
+  color: 0xe0f7fa,
+  transmission: 0.95,
+  roughness: 0.05,
+  thickness: 0.15,
+  ior: 1.5,
+  transparent: true,
+  opacity: 0.18,
+  metalness: 0,
+  clearcoat: 1,
+  clearcoatRoughness: 0.06,
+  envMapIntensity: 1.8,
+  depthWrite: false
+});
+
+const G = TANK.glass, W = TANK.w, D = TANK.d, H = TANK.h;
+function glassPanel(w, h, d, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), glassMat);
+  m.position.set(x, y, z);
+  tankGroup.add(m);
+}
+glassPanel(W, H - G, G, 0, G + (H - G) / 2,  D / 2 - G / 2);   // front
+glassPanel(W, H - G, G, 0, G + (H - G) / 2, -D / 2 + G / 2);   // back
+glassPanel(G, H - G, D - 2 * G, -W / 2 + G / 2, G + (H - G) / 2, 0); // left
+glassPanel(G, H - G, D - 2 * G,  W / 2 - G / 2, G + (H - G) / 2, 0); // right
+glassPanel(W, G, D, 0, G / 2, 0);                               // bottom (top stays open)
+
+/* Matte-black frame: top rim, corner posts, base trim */
+const frameMat = new THREE.MeshStandardMaterial({ color: 0x161616, roughness: 0.55, metalness: 0.35, envMapIntensity: 0.6 });
+function bar(w, h, d, x, y, z, mat = frameMat) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = true; m.receiveShadow = true;
+  tankGroup.add(m);
+  return m;
+}
+const rimY = H + 0.035, rimT = 0.13, rimW = 0.15;
+bar(W + 2 * rimW, rimT, rimW, 0, rimY,  D / 2 + rimW / 2 - 0.02);
+bar(W + 2 * rimW, rimT, rimW, 0, rimY, -D / 2 - rimW / 2 + 0.02);
+bar(rimW, rimT, D + 0.04,  W / 2 + rimW / 2 - 0.02, rimY, 0);
+bar(rimW, rimT, D + 0.04, -W / 2 - rimW / 2 + 0.02, rimY, 0);
+for (const sx of [-1, 1]) for (const sz of [-1, 1])
+  bar(0.09, H, 0.09, sx * (W / 2 + 0.015), H / 2, sz * (D / 2 + 0.015));      // corner posts
+bar(W + 0.16, 0.09, D + 0.16, 0, 0.045, 0);                                   // base trim
+
+/* Slim LED light bar bridging the rim */
+bar(W - 0.3, 0.07, 0.24, 0, H + 0.02, 0);
+const led = new THREE.Mesh(
+  new THREE.BoxGeometry(W - 0.5, 0.022, 0.15),
+  new THREE.MeshStandardMaterial({ color: 0xfff3e0, emissive: 0xffe0b2, emissiveIntensity: 2.6, roughness: 0.4 })
+);
+led.position.set(0, H - 0.02, 0);
+tankGroup.add(led);
+
+/* Wooden-style stand cabinet */
+const standMat = new THREE.MeshStandardMaterial({ color: 0x181209, roughness: 0.7, metalness: 0.08, envMapIntensity: 0.4 });
+const stand = new THREE.Mesh(new THREE.BoxGeometry(W + 0.5, 0.82, D + 0.5), standMat);
+stand.position.y = -0.49;
+stand.castShadow = true; stand.receiveShadow = true;
+scene.add(stand);
+const standTop = new THREE.Mesh(new THREE.BoxGeometry(W + 0.6, 0.08, D + 0.6),
+  new THREE.MeshStandardMaterial({ color: 0x0d0a06, roughness: 0.5, metalness: 0.2 }));
+standTop.position.y = -0.04;
+standTop.castShadow = true; standTop.receiveShadow = true;
+scene.add(standTop);
+
+/* ============================================================
+   Water — tinted volume + animated ripple surface
+============================================================ */
+const waterMat = new THREE.MeshPhysicalMaterial({
+  color: 0x1e88e5, transparent: true, opacity: 0.18,
+  roughness: 0.15, metalness: 0, envMapIntensity: 0.5, depthWrite: false
+});
+const waterH = 3.46;
+const waterGeo = new THREE.BoxGeometry(W - 2 * G - 0.02, waterH, D - 2 * G - 0.02);
+waterGeo.clearGroups();                 // drop the top face — the ripple surface replaces it
+waterGeo.addGroup(0, 12, 0);
+waterGeo.addGroup(18, 18, 0);
+const waterBody = new THREE.Mesh(waterGeo, waterMat);
+waterBody.position.y = G + 0.01 + waterH / 2;
+scene.add(waterBody);
+
+const surfaceMat = new THREE.MeshPhysicalMaterial({
+  color: 0x3fa9f5, transparent: true, opacity: 0.30,
+  roughness: 0.08, metalness: 0, clearcoat: 0.7, clearcoatRoughness: 0.15,
+  envMapIntensity: 0.9, side: THREE.DoubleSide, depthWrite: false
+});
+surfaceMat.onBeforeCompile = sh => {
+  sh.uniforms.uTime = uTime;
+  sh.vertexShader = /* glsl */`
+    uniform float uTime;
+    float waveH(vec2 p) {
+      return 0.020 * sin(p.x * 2.3 + uTime * 1.35)
+           + 0.014 * sin(p.y * 3.1 - uTime * 1.05)
+           + 0.011 * sin((p.x + p.y) * 1.7 + uTime * 0.8)
+           + 0.007 * sin(p.x * 4.7 - uTime * 1.9);
+    }
+  ` + sh.vertexShader
+    .replace('#include <beginnormal_vertex>', /* glsl */`
+      float wH = waveH(position.xy);
+      float wE = 0.05;
+      float wDx = waveH(position.xy + vec2(wE, 0.0)) - wH;
+      float wDy = waveH(position.xy + vec2(0.0, wE)) - wH;
+      vec3 objectNormal = normalize(vec3(-wDx / wE, -wDy / wE, 1.0));
+    `)
+    .replace('#include <begin_vertex>', /* glsl */`
+      vec3 transformed = vec3(position.x, position.y, position.z + wH);
+    `);
+};
+const surface = new THREE.Mesh(new THREE.PlaneGeometry(W - 2 * G - 0.02, D - 2 * G - 0.02, 64, 32), surfaceMat);
+surface.rotation.x = -Math.PI / 2;
+surface.position.y = TANK.waterTop;
+scene.add(surface);
+
+/* ============================================================
+   Sand bed + animated caustics projected on it
+============================================================ */
+const sandGeo = new THREE.PlaneGeometry(W - 0.16, D - 0.16, 64, 32);
+sandGeo.rotateX(-Math.PI / 2);
+{
+  const p = sandGeo.attributes.position;
+  const colors = [];
+  const cA = new THREE.Color(0xcdbb92), cB = new THREE.Color(0xa8906a), tmp = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i);
+    const n = Math.sin(x * 3.1) * Math.cos(z * 2.7) * 0.5 + Math.sin(x * 7.3 + z * 5.1) * 0.3 + Math.random() * 0.2;
+    p.setY(i, 0.028 * n + 0.02);
+    tmp.lerpColors(cA, cB, THREE.MathUtils.clamp(0.5 + n * 0.5, 0, 1));
+    colors.push(tmp.r, tmp.g, tmp.b);
+  }
+  sandGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  sandGeo.computeVertexNormals();
+}
+const sand = new THREE.Mesh(sandGeo, new THREE.MeshStandardMaterial({
+  vertexColors: true, roughness: 0.95, metalness: 0, envMapIntensity: 0.3
+}));
+sand.position.y = 0.075;
+sand.receiveShadow = true;
+scene.add(sand);
+
+const causticOverlay = new THREE.Mesh(
+  new THREE.PlaneGeometry(W - 0.3, D - 0.3),
+  new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+    uniforms: { uTime },
+    vertexShader: /* glsl */`
+      varying vec2 vUv;
+      void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: /* glsl */`
+      varying vec2 vUv;
+      uniform float uTime;
+      ${CAUSTIC_GLSL}
+      void main() {
+        float c = caustic(vUv * vec2(3.4, 1.7), uTime * 0.55);
+        float fade = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x))
+                   * smoothstep(0.0, 0.12, vUv.y) * (1.0 - smoothstep(0.88, 1.0, vUv.y));
+        float a = c * 0.22 * fade * (0.85 + 0.15 * sin(uTime * 0.7));
+        gl_FragColor = vec4(vec3(0.35, 0.65, 0.95), a);
+        #include <colorspace_fragment>
+      }`
+  })
+);
+causticOverlay.rotation.x = -Math.PI / 2;
+causticOverlay.position.y = 0.135;
+causticOverlay.renderOrder = 2;
+scene.add(causticOverlay);
+
+/* ============================================================
+   Stones & gravel
+============================================================ */
+const stonePalette = [0x8D6E63, 0xA1887F, 0x9E9E9E, 0x6D4C41];
+const stoneGeos = [new THREE.DodecahedronGeometry(1, 0), new THREE.IcosahedronGeometry(1, 1)];
+for (let i = 0; i < 24; i++) {
+  const big = i < 6;
+  const r = big ? rand(0.15, 0.24) : rand(0.06, 0.13);
+  const col = new THREE.Color(pick(stonePalette));
+  col.offsetHSL(rand(-0.02, 0.02), rand(-0.05, 0.05), rand(-0.05, 0.05));
+  const m = new THREE.Mesh(pick(stoneGeos), new THREE.MeshStandardMaterial({
+    color: col, roughness: 0.9, metalness: 0.02, envMapIntensity: 0.35, flatShading: big
+  }));
+  m.scale.set(r * rand(0.85, 1.25), r * 0.55, r * rand(0.7, 1.1));
+  m.position.set(rand(-2.7, 2.7), 0.1 + r * 0.28, rand(-1.2, 1.2));
+  m.rotation.set(rand(-0.15, 0.15), rand(0, Math.PI * 2), rand(-0.15, 0.15));
+  m.castShadow = true; m.receiveShadow = true;
+  scene.add(m);
+}
+/* tiny gravel scatter — one instanced draw call */
+{
+  const peb = new THREE.InstancedMesh(
+    new THREE.IcosahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, envMapIntensity: 0.3 }),
+    70
+  );
+  const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), E = new THREE.Euler(), S = new THREE.Vector3(), P = new THREE.Vector3();
+  const c = new THREE.Color();
+  for (let i = 0; i < 70; i++) {
+    const r = rand(0.02, 0.055);
+    P.set(rand(-2.8, 2.8), 0.105, rand(-1.3, 1.3));
+    E.set(rand(0, 3), rand(0, 3), rand(0, 3)); Q.setFromEuler(E);
+    S.set(r, r * 0.6, r);
+    M.compose(P, Q, S);
+    peb.setMatrixAt(i, M);
+    peb.setColorAt(i, c.set(pick(stonePalette)).offsetHSL(0, 0, rand(-0.06, 0.06)));
+  }
+  peb.instanceMatrix.needsUpdate = true;
+  if (peb.instanceColor) peb.instanceColor.needsUpdate = true;
+  peb.computeBoundingSphere();
+  peb.receiveShadow = true;
+  scene.add(peb);
+}
+
+/* ============================================================
+   Aquatic plants — blade clusters swaying in the current
+============================================================ */
+const plantPalette = [0x2E7D32, 0x388E3C, 0x1B5E20, 0x4CAF50];
+function bladeMaterial(color, height, phase, amp) {
+  const m = new THREE.MeshStandardMaterial({
+    color, roughness: 0.65, metalness: 0, side: THREE.DoubleSide, envMapIntensity: 0.35
+  });
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uTime = uTime;
+    sh.uniforms.uH = { value: height };
+    sh.uniforms.uPhase = { value: phase };
+    sh.uniforms.uAmp = { value: amp };
+    sh.vertexShader = 'uniform float uTime; uniform float uH; uniform float uPhase; uniform float uAmp;\n' +
+      sh.vertexShader.replace('#include <begin_vertex>', /* glsl */`
+        vec3 transformed = vec3(position);
+        float bendF = pow(clamp(position.y / uH, 0.0, 1.0), 1.8);
+        transformed.x += sin(uTime * 0.9 + uPhase + position.y * 1.4) * uAmp * bendF;
+        transformed.z += cos(uTime * 0.63 + uPhase * 1.7 + position.y * 1.1) * uAmp * 0.6 * bendF;
+      `);
+  };
+  return m;
+}
+function bladeGeometry(width, height) {
+  const g = new THREE.PlaneGeometry(width, height, 1, 10);
+  g.translate(0, height / 2, 0);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const y = p.getY(i), t = THREE.MathUtils.clamp(y / height, 0, 1);
+    p.setX(i, p.getX(i) * (1 - Math.pow(t, 1.6) * 0.9));   // taper to a pointed tip
+    p.setZ(i, Math.pow(t, 2) * 0.07);                      // gentle static bow
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const clusters = [
+  [-2.55, -1.12, 7, 1.75], [-1.75, -1.22, 5, 1.35], [0.35, -1.26, 6, 1.55],
+  [1.7, -1.18, 5, 1.25], [2.55, -1.05, 7, 1.7]
+];
+for (const [cx, cz, count, maxH] of clusters) {
+  for (let i = 0; i < count; i++) {
+    const h = rand(maxH * 0.55, maxH);
+    const blade = new THREE.Mesh(
+      bladeGeometry(rand(0.09, 0.16), h),
+      bladeMaterial(new THREE.Color(pick(plantPalette)).offsetHSL(rand(-0.02, 0.02), 0, rand(-0.04, 0.04)), h, rand(0, Math.PI * 2), rand(0.07, 0.14))
+    );
+    blade.position.set(cx + rand(-0.14, 0.14), 0.1, cz + rand(-0.09, 0.09));
+    blade.rotation.set(rand(-0.08, 0.08), rand(0, Math.PI * 2), rand(-0.14, 0.14));
+    blade.castShadow = true;
+    scene.add(blade);
+  }
+}
+
+/* ============================================================
+   Bubbles — two aerator streams
+============================================================ */
+const emitters = [
+  { x: -1.35, z: -0.55, acc: 0, rate: 3.0 },
+  { x:  1.95, z:  0.60, acc: 0, rate: 2.6 }
+];
+for (const e of emitters) {
+  const stone = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.07, 0.09, 0.06, 12),
+    new THREE.MeshStandardMaterial({ color: 0x777777, roughness: 0.9 })
+  );
+  stone.position.set(e.x, 0.13, e.z);
+  stone.castShadow = true;
+  scene.add(stone);
+}
+const bubbleGeo = new THREE.SphereGeometry(1, 14, 12);
+const bubbleMat = new THREE.MeshPhysicalMaterial({
+  color: 0xd8f3ff, metalness: 0, roughness: 0.04,
+  transmission: 0.92, thickness: 0.04, ior: 1.33,
+  iridescence: 0.85, iridescenceIOR: 1.32,
+  transparent: true, opacity: 0.85, envMapIntensity: 1.4, depthWrite: false
+});
+const bubbles = [];
+for (let i = 0; i < 48; i++) {
+  const m = new THREE.Mesh(bubbleGeo, bubbleMat);
+  m.visible = false;
+  scene.add(m);
+  bubbles.push({ mesh: m, active: false, x: 0, z: 0, y: 0, s: 0.03, rise: 0.6, seed: 0, born: 0 });
+}
+function spawnBubble(e, t) {
+  const b = bubbles.find(b => !b.active);
+  if (!b) return;
+  b.active = true; b.mesh.visible = true;
+  b.x = e.x + rand(-0.02, 0.02); b.z = e.z + rand(-0.02, 0.02);
+  b.y = 0.17; b.s = rand(0.028, 0.058); b.rise = rand(0.5, 0.85);
+  b.seed = rand(0, Math.PI * 2); b.born = t;
+}
+function updateBubbles(t, dt) {
+  for (const e of emitters) {
+    e.acc += dt * e.rate;
+    while (e.acc >= 1) { e.acc -= 1; spawnBubble(e, t); }
+  }
+  for (const b of bubbles) {
+    if (!b.active) continue;
+    b.y += b.rise * dt;
+    const prog = (b.y - 0.17) / (TANK.waterTop - 0.25);
+    if (b.y >= TANK.waterTop - 0.05) { b.active = false; b.mesh.visible = false; continue; }
+    const wob = 0.03 * (0.3 + prog);
+    b.mesh.position.set(
+      b.x + Math.sin(t * 2.3 + b.seed) * wob,
+      b.y,
+      b.z + Math.cos(t * 1.9 + b.seed * 1.3) * wob
+    );
+    const grow = Math.min(1, (t - b.born) * 6);
+    const s = b.s * grow * (1 - 0.3 * prog) * (1 + 0.05 * Math.sin(t * 5 + b.seed));
+    b.mesh.scale.setScalar(Math.max(s, 0.001));
+  }
+}
+
+/* ============================================================
+   Clownfish — procedural multi-part model
+   Local space: +Z = forward (head), +Y = up, +X = fish's left
+============================================================ */
+/* --- body: organically deformed ellipsoid with shader stripes --- */
+const bodyGeo = new THREE.SphereGeometry(1, 48, 32);
+bodyGeo.scale(0.115, 0.255, 0.40);
+{
+  const p = bodyGeo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    let x = p.getX(i), y = p.getY(i);
+    const z = p.getZ(i);
+    const s = THREE.MathUtils.clamp((0.05 - z) / 0.45, 0, 1);  // 0 at head → 1 at tail
+    y *= 1 - 0.42 * s * s;                                     // narrow caudal peduncle
+    x *= 1 - 0.30 * s * s;
+    if (y < 0) y *= 1 + 0.10 * Math.exp(-Math.pow((z - 0.02) / 0.18, 2)); // belly bulge
+    p.setXYZ(i, x, y, z);
+  }
+  bodyGeo.computeVertexNormals();
+}
+const bodyMat = new THREE.MeshPhysicalMaterial({
+  color: 0xFF6D00, roughness: 0.42, metalness: 0,
+  clearcoat: 0.45, clearcoatRoughness: 0.35, envMapIntensity: 0.55
+});
+bodyMat.onBeforeCompile = sh => {
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vFishLocal;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFishLocal = position;');
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vFishLocal;')
+    .replace('#include <color_fragment>', /* glsl */`
+      #include <color_fragment>
+      {
+        vec3 fp = vFishLocal;
+        // lighter belly, slightly shaded back
+        float bellyM = 1.0 - smoothstep(-0.20, -0.02, fp.y);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1.0, 0.60, 0.22), bellyM * 0.5);
+        diffuseColor.rgb *= 1.0 - 0.16 * smoothstep(0.10, 0.24, fp.y);
+        // three white vertical bands with thin black borders
+        float zm = fp.z - 0.05 * smoothstep(-0.02, 0.20, fp.y);   // mid band bulges forward up top
+        float w1 = 1.0 - smoothstep(0.030, 0.036, abs(fp.z - 0.185));
+        float w2 = 1.0 - smoothstep(0.052, 0.060, abs(zm + 0.02));
+        float w3 = 1.0 - smoothstep(0.024, 0.030, abs(fp.z + 0.345));
+        float b1 = 1.0 - smoothstep(0.044, 0.052, abs(fp.z - 0.185));
+        float b2 = 1.0 - smoothstep(0.072, 0.082, abs(zm + 0.02));
+        float b3 = 1.0 - smoothstep(0.038, 0.046, abs(fp.z + 0.345));
+        float blackM = max(b1, max(b2, b3));
+        float whiteM = max(w1, max(w2, w3));
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.015), blackM);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.96, 0.97, 0.98), whiteM);
+      }
+    `);
+};
+
+/* --- fin materials: orange (with subtle rays), white & black edging --- */
+const finOrangeMat = new THREE.MeshStandardMaterial({
+  color: 0xff7d1a, roughness: 0.5, metalness: 0, side: THREE.DoubleSide,
+  emissive: 0x903c00, emissiveIntensity: 0.18, envMapIntensity: 0.4, depthWrite: false
+});
+finOrangeMat.onBeforeCompile = sh => {
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec2 vFinLocal;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFinLocal = position.xy;');
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying vec2 vFinLocal;')
+    .replace('#include <color_fragment>', /* glsl */`
+      #include <color_fragment>
+      float finAng = atan(vFinLocal.y, vFinLocal.x);
+      diffuseColor.rgb *= 0.90 + 0.10 * sin(finAng * 26.0);   // faint fin rays
+    `);
+};
+const finWhiteMat = new THREE.MeshStandardMaterial({
+  color: 0xf2f2f2, roughness: 0.5, side: THREE.DoubleSide, envMapIntensity: 0.4, depthWrite: false
+});
+const finBlackMat = new THREE.MeshStandardMaterial({
+  color: 0x121212, roughness: 0.6, side: THREE.DoubleSide, envMapIntensity: 0.3, depthWrite: false
+});
+
+/* Fins are layered silhouettes: black outline → white submargin → orange fin.
+   Drawn back-to-front via renderOrder so the orange face wins from both sides. */
+function layeredFin(shape, layers, curveSegments = 12) {
+  const geo = new THREE.ShapeGeometry(shape, curveSegments);
+  const pts = shape.getPoints(24);
+  let cx = 0, cy = 0;
+  for (const p of pts) { cx += p.x; cy += p.y; }
+  cx /= pts.length; cy /= pts.length;
+  const group = new THREE.Group();
+  layers.forEach((L, i) => {
+    const m = new THREE.Mesh(geo, L.mat);
+    m.scale.set(L.s, L.s, 1);
+    m.position.set(cx * (1 - L.s), cy * (1 - L.s), 0);
+    m.renderOrder = i + 1;
+    m.castShadow = true;
+    group.add(m);
+  });
+  return group;
+}
+const BW = (s, w) => [{ s: s, mat: finBlackMat }, { s: w, mat: finWhiteMat }, { s: 1, mat: finOrangeMat }];
+const B_ = s => [{ s: s, mat: finBlackMat }, { s: 1, mat: finOrangeMat }];
+
+/* caudal (tail) — rounded fan */
+const tailShape = new THREE.Shape();
+tailShape.moveTo(0, 0.05);
+tailShape.quadraticCurveTo(0.16, 0.165, 0.26, 0.135);
+tailShape.quadraticCurveTo(0.305, 0.0, 0.26, -0.135);
+tailShape.quadraticCurveTo(0.16, -0.165, 0, -0.05);
+tailShape.closePath();
+
+/* dorsal — spiny front section + soft rounded rear lobe */
+const dorsalShape = new THREE.Shape();
+dorsalShape.moveTo(-0.16, 0.19);
+dorsalShape.lineTo(-0.145, 0.26);
+dorsalShape.lineTo(-0.11, 0.305);
+dorsalShape.lineTo(-0.085, 0.285);
+dorsalShape.lineTo(-0.055, 0.315);
+dorsalShape.lineTo(-0.03, 0.29);
+dorsalShape.lineTo(0.0, 0.32);
+dorsalShape.lineTo(0.025, 0.295);
+dorsalShape.quadraticCurveTo(0.10, 0.34, 0.17, 0.315);
+dorsalShape.quadraticCurveTo(0.24, 0.29, 0.285, 0.20);
+dorsalShape.lineTo(0.30, 0.115);
+dorsalShape.quadraticCurveTo(0.10, 0.20, -0.05, 0.225);
+dorsalShape.quadraticCurveTo(-0.12, 0.225, -0.16, 0.19);
+dorsalShape.closePath();
+
+/* anal fin — small fan under the rear body */
+const analShape = new THREE.Shape();
+analShape.moveTo(0.12, -0.15);
+analShape.quadraticCurveTo(0.15, -0.30, 0.255, -0.27);
+analShape.lineTo(0.30, -0.115);
+analShape.quadraticCurveTo(0.20, -0.145, 0.12, -0.15);
+analShape.closePath();
+
+/* pectoral & pelvic — small paddles */
+const pectShape = new THREE.Shape();
+pectShape.moveTo(0, 0.01);
+pectShape.quadraticCurveTo(0.10, 0.07, 0.145, 0.02);
+pectShape.quadraticCurveTo(0.12, -0.06, 0, -0.045);
+pectShape.closePath();
+const pelvShape = new THREE.Shape();
+pelvShape.moveTo(0, 0.01);
+pelvShape.quadraticCurveTo(0.07, 0.045, 0.11, 0.0);
+pelvShape.quadraticCurveTo(0.08, -0.05, 0, -0.03);
+pelvShape.closePath();
+
+/* eyes & mouth */
+const eyeGeo = new THREE.SphereGeometry(0.042, 20, 16);
+const pupilGeo = new THREE.SphereGeometry(0.026, 16, 12);
+const glintGeo = new THREE.SphereGeometry(0.0085, 8, 8);
+const mouthGeo = new THREE.SphereGeometry(0.016, 10, 8);
+const eyeMat = new THREE.MeshPhysicalMaterial({ color: 0x30200c, roughness: 0.1, clearcoat: 1, clearcoatRoughness: 0.05, envMapIntensity: 1.0 });
+const pupilMat = new THREE.MeshPhysicalMaterial({ color: 0x050505, roughness: 0.05, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 1.2 });
+const glintMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1.6, roughness: 0.2 });
+const mouthMat = new THREE.MeshStandardMaterial({ color: 0x2e1608, roughness: 0.6 });
+
+function sagittal(finGroup) {           // fins drawn in XY → rotate into the fish's YZ plane
+  finGroup.rotation.y = Math.PI / 2;
+  return finGroup;
+}
+
+/* assemble the template fish */
+const fishTemplate = new THREE.Group();
+{
+  const inner = new THREE.Group(); inner.name = 'inner';
+  fishTemplate.add(inner);
+
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  body.castShadow = true;
+  inner.add(body);
+
+  const tailPivot = new THREE.Group(); tailPivot.name = 'tailPivot';
+  tailPivot.position.set(0, 0, -0.36);
+  tailPivot.add(sagittal(layeredFin(tailShape, BW(1.14, 1.06))));
+  inner.add(tailPivot);
+
+  const dorsalSway = new THREE.Group(); dorsalSway.name = 'dorsalSway';
+  dorsalSway.add(sagittal(layeredFin(dorsalShape, BW(1.10, 1.045), 8)));
+  inner.add(dorsalSway);
+
+  const analSway = new THREE.Group(); analSway.name = 'analSway';
+  analSway.add(sagittal(layeredFin(analShape, BW(1.14, 1.06))));
+  inner.add(analSway);
+
+  for (const side of [1, -1]) {
+    const pect = new THREE.Group(); pect.name = side > 0 ? 'pectL' : 'pectR';
+    pect.position.set(side * 0.092, 0.02, 0.13);
+    pect.rotation.y = side * 2.0;
+    const fin = layeredFin(pectShape, B_(1.18));
+    fin.rotation.z = -0.25;
+    pect.add(fin);
+    inner.add(pect);
+
+    const pelv = new THREE.Group(); pelv.name = side > 0 ? 'pelvL' : 'pelvR';
+    pelv.position.set(side * 0.045, -0.17, 0.10);
+    pelv.rotation.y = side * 2.6;
+    const pf = layeredFin(pelvShape, B_(1.22));
+    pf.rotation.z = -0.7;
+    pelv.add(pf);
+    inner.add(pelv);
+
+    const eye = new THREE.Mesh(eyeGeo, eyeMat);
+    eye.position.set(side * 0.074, 0.075, 0.26);
+    inner.add(eye);
+    const pupil = new THREE.Mesh(pupilGeo, pupilMat);
+    pupil.position.set(side * 0.097, 0.079, 0.272);
+    inner.add(pupil);
+    const glint = new THREE.Mesh(glintGeo, glintMat);
+    glint.position.set(side * 0.105, 0.096, 0.286);
+    inner.add(glint);
+  }
+
+  const mouth = new THREE.Mesh(mouthGeo, mouthMat);
+  mouth.scale.set(1, 0.7, 0.6);
+  mouth.position.set(0, -0.015, 0.394);
+  inner.add(mouth);
+}
+
+/* --- autonomous swimming behaviour --- */
+const SWIM = { x: 2.05, z: 0.60, yMin: 0.85, yMax: 2.9 };
+const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _v = new THREE.Vector3(), _v2 = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+
+function randomWaypoint() {
+  return new THREE.Vector3(rand(-SWIM.x, SWIM.x), rand(SWIM.yMin, SWIM.yMax), rand(-SWIM.z, SWIM.z));
+}
+class Fish {
+  constructor(scale, baseSpeed, pos, phase) {
+    this.root = fishTemplate.clone(true);
+    this.root.scale.setScalar(scale);
+    this.inner = this.root.getObjectByName('inner');
+    this.tail = this.root.getObjectByName('tailPivot');
+    this.dorsal = this.root.getObjectByName('dorsalSway');
+    this.anal = this.root.getObjectByName('analSway');
+    this.pectL = this.root.getObjectByName('pectL');
+    this.pectR = this.root.getObjectByName('pectR');
+    this.pelvL = this.root.getObjectByName('pelvL');
+    this.pelvR = this.root.getObjectByName('pelvR');
+    this.pos = pos.clone();
+    this.heading = new THREE.Vector3(Math.cos(phase), 0, Math.sin(phase)).normalize();
+    this.target = randomWaypoint();
+    this.targetAge = 0;
+    this.baseSpeed = baseSpeed;          // world units / second (≈0.005–0.015 per frame)
+    this.phase = phase;
+    this.bank = 0;
+    this.speed = baseSpeed;
+    scene.add(this.root);
+  }
+  retarget() { this.target = randomWaypoint(); this.targetAge = 0; }
+  update(t, dt, others) {
+    this.targetAge += dt;
+    const dist = this.pos.distanceTo(this.target);
+    if (dist < 0.45 || this.targetAge > 9) this.retarget();
+
+    // desired direction: toward waypoint, gently horizontal
+    _v.copy(this.target).sub(this.pos);
+    _v.y *= 0.6;
+    _v.normalize();
+    // soft separation from the other fish
+    for (const o of others) {
+      if (o === this) continue;
+      _v2.copy(this.pos).sub(o.pos);
+      const d = _v2.length();
+      if (d < 0.75 && d > 1e-4) _v.addScaledVector(_v2.normalize(), (0.75 - d) * 1.6);
+    }
+    _v.y = THREE.MathUtils.clamp(_v.y, -0.35, 0.35);
+    _v.normalize();
+
+    const prevX = this.heading.x, prevZ = this.heading.z;
+    this.heading.lerp(_v, 1 - Math.exp(-dt * 2.2)).normalize();
+
+    // speed: individual cruise with slow surges, easing off near the waypoint
+    this.speed = this.baseSpeed * (0.8 + 0.35 * Math.sin(t * 0.31 + this.phase * 2.0))
+               * THREE.MathUtils.clamp(dist / 0.8, 0.35, 1);
+    this.pos.addScaledVector(this.heading, this.speed * dt);
+    this.pos.y += Math.sin(t * 1.1 + this.phase) * 0.0012;   // gentle bob
+
+    // hard tank bounds (fish never clip the glass)
+    let clamped = false;
+    if (Math.abs(this.pos.x) > SWIM.x) { this.pos.x = Math.sign(this.pos.x) * SWIM.x; clamped = true; }
+    if (Math.abs(this.pos.z) > SWIM.z) { this.pos.z = Math.sign(this.pos.z) * SWIM.z; clamped = true; }
+    if (this.pos.y < SWIM.yMin) { this.pos.y = SWIM.yMin; clamped = true; }
+    if (this.pos.y > SWIM.yMax) { this.pos.y = SWIM.yMax; clamped = true; }
+    if (clamped && this.targetAge > 0.6) this.retarget();
+
+    // smooth orientation (slerp toward heading)
+    _m4.lookAt(_v.copy(this.pos).add(this.heading), this.pos, UP);
+    _q.setFromRotationMatrix(_m4);
+    this.root.quaternion.slerp(_q, 1 - Math.exp(-dt * 3.5));
+    this.root.position.copy(this.pos);
+
+    // bank into the turn
+    const crossY = prevX * this.heading.z - prevZ * this.heading.x;
+    const dot = prevX * this.heading.x + prevZ * this.heading.z;
+    const turnRate = Math.atan2(crossY, dot) / Math.max(dt, 1e-4);
+    const bankTarget = THREE.MathUtils.clamp(turnRate * 0.22, -0.32, 0.32);
+    this.bank += (bankTarget - this.bank) * (1 - Math.exp(-dt * 4));
+    this.inner.rotation.z = this.bank;
+
+    // tail wag — frequency rises with speed (±~20°)
+    const wagF = 2.0 + this.speed * 3.2;
+    const wag = Math.sin(t * wagF * Math.PI * 2 + this.phase);
+    this.tail.rotation.y = wag * (0.30 + this.speed * 0.12);
+    this.inner.rotation.y = Math.sin(t * wagF * Math.PI * 2 + this.phase - 0.6) * 0.05;
+
+    // fin motion
+    this.dorsal.rotation.z = Math.sin(t * 1.4 + this.phase) * 0.05;
+    this.anal.rotation.z = Math.sin(t * 1.6 + this.phase + 1.0) * 0.06;
+    this.pectL.rotation.y =  2.0 + Math.sin(t * 6.5 + this.phase) * 0.30;
+    this.pectR.rotation.y = -2.0 - Math.sin(t * 6.5 + this.phase + 0.4) * 0.30;
+    this.pelvL.rotation.y =  2.6 + Math.sin(t * 4.0 + this.phase) * 0.12;
+    this.pelvR.rotation.y = -2.6 - Math.sin(t * 4.0 + this.phase + 0.7) * 0.12;
+  }
+}
+const fishes = [
+  new Fish(0.9, 0.44, new THREE.Vector3(-1.5, 1.8,  0.2), 0.0),
+  new Fish(1.0, 0.62, new THREE.Vector3( 0.5, 2.3, -0.3), 2.1),
+  new Fish(1.1, 0.50, new THREE.Vector3( 1.6, 1.3,  0.3), 4.2)
+];
+
+/* ============================================================
+   Resize + main loop
+============================================================ */
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+let firstFrame = true;
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  uTime.value = t;
+
+  for (const f of fishes) f.update(t, dt, fishes);
+  updateBubbles(t, dt);
+  controls.update();
+  renderer.render(scene, camera);
+
+  if (firstFrame) {
+    firstFrame = false;
+    document.getElementById('loading').classList.add('hidden');
+  }
+}
+animate();
+
+}
+</script>
+</body>
+</html>
